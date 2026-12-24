@@ -14,4 +14,13 @@ The analysis used survey-weighted logistic regression, pooled estimates across t
 - [Full report and appendices](report.pdf)
 - [CDC 2024 NHIS data and documentation](https://www.cdc.gov/nchs/nhis/documentation/2024-nhis.html)
 
-This repository is a report and methods portfolio. The original analysis script is not included.
+## Reproduce the analysis
+
+Download `adult24csv.zip` (Sample Adult) and `adultinc24csv.zip` (Adult Income Imputation) from the CDC page above and place them in `data/` at the repository root. Install the R dependencies and run:
+
+```r
+install.packages(c("knitr", "survey", "mitools"))
+knitr::purl("Regression2_Analysis.Rmd", output = tempfile(fileext = ".R")) |> source()
+```
+
+The [R Markdown source](Regression2_Analysis.Rmd) contains data preparation, descriptive analysis, survey-weighted modeling and internal validation. Set `NHIS_DATA_DIR` to use a different data directory and `REGRESSION2_OUTPUT` to redirect generated results.

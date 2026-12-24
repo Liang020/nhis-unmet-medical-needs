@@ -1,0 +1,807 @@
+---
+title: "Cost-Related Unmet Medical Needs Among U.S. Adults"
+author: "Liang Hong"
+date: "`r format(Sys.Date(), '%Y-%m-%d')`"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = TRUE, message = FALSE)
+```
+
+This file contains the current data preparation and descriptive analysis for the
+2024 NHIS Regression II project. Run the chunks in order. Result tables are saved under
+`Final/Results`. Predictor coding is based on the 2024 NHIS public-use codebook.
+The initial income summaries use the main Adult file. Later sections pool all ten
+supplied income imputations for description and prepare training-only missing
+value processing for prediction.
+
+## Import data and define the outcome
+
+```{r import_and_outcome}
+if (!requireNamespace("survey", quietly = TRUE)) {
+  stop('Please run install.packages("survey") once, then run this script again.')
+}
+
+project_dir <- Sys.getenv("REGRESSION2_OUTPUT", unset = getwd())
+data_dir <- Sys.getenv("NHIS_DATA_DIR", unset = file.path(getwd(), "data"))
+zip_path <- file.path(data_dir, "adult24csv.zip")
+output_dir <- file.path(project_dir, "Results", "01_data_check")
+
+if (!file.exists(zip_path)) {
+  stop("NHIS ZIP file not found at: ", zip_path)
+}
+zip_contents <- unzip(zip_path, list = TRUE)$Name
+csv_name <- zip_contents[basename(tolower(zip_contents)) == "adult24.csv"]
+if (length(csv_name) != 1L) {
+  stop("Expected one adult24.csv inside the ZIP.")
+}
+
+nhis <- read.csv(unz(zip_path, csv_name), check.names = FALSE)
+names(nhis) <- toupper(names(nhis))
+required_vars <- c("AGEP_A", "MEDDL12M_A", "MEDNG12M_A",
+                   "WTFA_A", "PSTRAT", "PPSU")
+missing_vars <- setdiff(required_vars, names(nhis))
+if (length(missing_vars) > 0L) {
+  stop("Required variables missing: ", paste(missing_vars, collapse = ", "))
+}
+
+# Outcome codes: 1 Yes, 2 No, 7 Refused, 8 Not ascertained, 9 Don't know.
+# MEDNG12M_A only: yes = positive, no = negative.
+nhis$unmet_cost <- NA_integer_
+positive <- nhis$MEDNG12M_A %in% 1
+negative <- nhis$MEDNG12M_A %in% 2
+nhis$unmet_cost[positive] <- 1L
+nhis$unmet_cost[negative] <- 0L
+
+# AGEP_A: valid ages 18–84, 85 represents 85 or older.
+# 97 and 99 are special responses, not valid ages.
+nhis$valid_age <- nhis$AGEP_A %in% 18:85
+nhis$valid_weight <- is.finite(nhis$WTFA_A) & nhis$WTFA_A > 0
+nhis$valid_design <- !is.na(nhis$PSTRAT) & !is.na(nhis$PPSU)
+nhis$eligible <- nhis$valid_age & nhis$valid_weight &
+  nhis$valid_design & !is.na(nhis$unmet_cost)
+```
+
+## Sample selection and prevalence
+
+```{r sample_and_prevalence}
+# Sequential exclusions; later rows start with records retained in earlier rows.
+keep_age <- nhis$valid_age
+keep_weight <- keep_age & nhis$valid_weight
+keep_design <- keep_weight & nhis$valid_design
+keep_outcome <- keep_design & !is.na(nhis$unmet_cost)
+retained <- c(nrow(nhis), sum(keep_age), sum(keep_weight),
+              sum(keep_design), sum(keep_outcome))
+flow <- data.frame(
+  Step = c("Original Sample Adult records", "Valid recorded adult age",
+           "Positive finite adult weight", "Nonmissing survey design variables",
+           "Classifiable outcome / eligible sample"),
+  Retained_N = retained,
+  Excluded_at_step_N = c(0L, -diff(retained))
+)
+analytic <- nhis[nhis$eligible, , drop = FALSE]
+if (nrow(analytic) == 0L) stop("No eligible records. Check the selection rules.")
+
+outcome_counts <- data.frame(
+  Outcome = c("No cost-related unmet medical needs", "Cost-related unmet medical needs"),
+  N = c(sum(analytic$unmet_cost == 0), sum(analytic$unmet_cost == 1))
+)
+outcome_counts$Unweighted_percent <- 100 * outcome_counts$N / nrow(analytic)
+
+# Keep the design-valid adult records when constructing the survey object.
+# Define the observed-outcome analytic sample as a survey subpopulation.
+design_base <- nhis[nhis$valid_weight & nhis$valid_design, , drop = FALSE]
+nhis_design <- survey::svydesign(
+  ids = ~PPSU, strata = ~PSTRAT, weights = ~WTFA_A,
+  nest = TRUE, data = design_base
+)
+analytic_design <- subset(nhis_design, valid_age & !is.na(unmet_cost))
+prevalence_estimate <- survey::svyciprop(
+  ~I(unmet_cost == 1), design = analytic_design, method = "logit", level = 0.95
+)
+interval <- confint(prevalence_estimate)
+weighted_result <- data.frame(
+  Weighted_percent = 100 * as.numeric(coef(prevalence_estimate)),
+  CI_lower = 100 * interval[1],
+  CI_upper = 100 * interval[2]
+)
+
+# Show all outcome answer combinations, including special responses.
+outcome_crosstab <- as.data.frame(table(
+  Delayed_care_code = nhis$MEDDL12M_A,
+  Forgone_care_code = nhis$MEDNG12M_A,
+  useNA = "ifany"
+))
+outcome_crosstab <- outcome_crosstab[outcome_crosstab$Freq > 0, ]
+```
+
+## Inspect raw predictor codes and save initial checks
+
+```{r raw_predictor_checks}
+candidate_vars <- c(
+  "AGEP_A", "SEX_A", "RACEALLP_A", "HISP_A", "EDUCP_A", "RATCAT_A",
+  "EMPLASTWK_A", "HICOV_A", "HINOTYR_A", "USUALPL_A", "PHSTAT_A",
+  "DIBEV_A", "HYPEV_A", "COPDEV_A"
+)
+absent_candidates <- setdiff(candidate_vars, names(analytic))
+if (length(absent_candidates) > 0L) {
+  warning("Candidate variables absent: ", paste(absent_candidates, collapse = ", "))
+}
+available_vars <- intersect(candidate_vars, names(analytic))
+
+# Raw NA only. Special response codes still require variable-specific recoding.
+# Do not recode all 7/8/9 values globally: some are valid categories.
+raw_na_summary <- data.frame(
+  Variable = available_vars,
+  Raw_NA_N = vapply(analytic[available_vars], function(x) sum(is.na(x)), integer(1))
+)
+raw_na_summary$Raw_NA_percent <- 100 * raw_na_summary$Raw_NA_N / nrow(analytic)
+
+raw_code_frequencies <- do.call(rbind, lapply(available_vars, function(v) {
+  x <- as.character(analytic[[v]])
+  x[is.na(x)] <- "<NA>"
+  tab <- table(x)
+  data.frame(Variable = v, Raw_code = names(tab), N = as.integer(tab),
+             Percent = 100 * as.integer(tab) / nrow(analytic))
+}))
+
+# Save small review tables and the R session information.
+dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+outputs <- list(
+  sample_flow = flow,
+  outcome_counts = outcome_counts,
+  weighted_prevalence = weighted_result,
+  outcome_answer_combinations = outcome_crosstab,
+  predictor_raw_na = raw_na_summary,
+  predictor_raw_codes = raw_code_frequencies
+)
+for (name in names(outputs)) {
+  write.csv(outputs[[name]], file.path(output_dir, paste0(name, ".csv")),
+            row.names = FALSE, na = "")
+}
+writeLines(capture.output(sessionInfo()), file.path(output_dir, "session_info.txt"))
+
+cat("\nSAMPLE FLOW\n")
+print(flow, row.names = FALSE)
+cat("\nUNWEIGHTED OUTCOME COUNTS\n")
+print(outcome_counts, row.names = FALSE, digits = 5)
+cat("\nSURVEY-WEIGHTED PREVALENCE AND 95% CI\n")
+print(weighted_result, row.names = FALSE, digits = 5)
+cat("\nPREDICTOR RAW NA COUNTS\n")
+print(raw_na_summary, row.names = FALSE)
+cat("\nResults saved to:\n", output_dir, "\n")
+cat("Raw NA counts do not include special survey response codes.\n")
+```
+
+## Clean predictors using the NHIS codebook
+
+```{r clean_predictors}
+output_dir <- file.path(project_dir, 'Results', '02_predictor_check')
+dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+d <- nhis
+
+# Only accept explicitly documented values. Keep special answers as NA.
+map_factor <- function(x, codes, labels) {
+  factor(x, levels = codes, labels = labels)
+}
+yes_no <- function(x) map_factor(x, c(2,1), c('No','Yes'))
+coverage_type <- function(x) {
+  z <- rep(NA_character_, length(x))
+  z[x %in% c(1,2)] <- 'Yes'
+  z[x %in% 3] <- 'No'
+  factor(z, levels = c('No','Yes'))
+}
+d$age_years <- ifelse(d$AGEP_A %in% 18:85, d$AGEP_A, NA)
+d$age_group <- cut(d$age_years, c(17,34,49,64,85),
+                   labels = c('18-34','35-49','50-64','65+'))
+d$sex <- map_factor(d$SEX_A, 1:2, c('Male','Female'))
+d$race_ethnicity <- map_factor(d$HISPALLP_A, 1:7,
+  c('Hispanic','Non-Hispanic White','Non-Hispanic Black','Non-Hispanic Asian',
+    'Non-Hispanic AIAN','Non-Hispanic AIAN and other race','Other single/multiple races'))
+educ <- rep(NA_integer_, nrow(d))
+educ[d$EDUCP_A %in% 0:2] <- 1
+educ[d$EDUCP_A %in% 3:4] <- 2
+educ[d$EDUCP_A %in% 5:7] <- 3
+educ[d$EDUCP_A %in% 8:10] <- 4
+d$education <- map_factor(educ, 1:4,
+ c('Less than high school','High school/GED','Some college/associate','Bachelor or higher'))
+income <- rep(NA_integer_, nrow(d))
+income[d$RATCAT_A %in% 1:3] <- 1
+income[d$RATCAT_A %in% 4:7] <- 2
+income[d$RATCAT_A %in% 8:11] <- 3
+income[d$RATCAT_A %in% 12:14] <- 4
+d$income_group <- map_factor(income, 1:4, c('<100% poverty threshold','100-<200% poverty threshold',
+ '200-<400% poverty threshold','400%+ poverty threshold'))
+d$employment <- yes_no(d$EMPWRKLSW1_A)
+d$current_insurance <- map_factor(d$NOTCOV_A, c(2,1), c('Insured','Uninsured'))
+history <- rep(NA_character_, nrow(d))
+history[d$NOTCOV_A %in% 1] <- 'Currently uninsured'
+history[d$NOTCOV_A %in% 2 & d$HINOTYR_A %in% 1] <- 'Insured now; past-year gap reported'
+history[d$NOTCOV_A %in% 2 & d$HINOTYR_A %in% 2] <- 'Insured now; no past-year gap reported'
+d$insurance_history <- factor(history, levels = c('Insured now; no past-year gap reported',
+ 'Insured now; past-year gap reported','Currently uninsured'))
+# Current edited insurance status takes precedence over the raw history item.
+# History is unresolved for insured adults with no valid history answer.
+d$private_coverage <- coverage_type(d$PRIVATE_A)
+d$medicare <- coverage_type(d$MEDICARE_A)
+d$medicaid <- coverage_type(d$MEDICAID_A)
+usual <- rep(NA_character_, nrow(d))
+usual[d$USUALPL_A %in% c(1,3)] <- 'Yes'
+usual[d$USUALPL_A %in% 2] <- 'No'
+d$usual_care <- factor(usual, levels = c('No','Yes'))
+d$self_rated_health <- map_factor(d$PHSTAT_A, 1:5, c('Excellent','Very good','Good','Fair','Poor'))
+d$diabetes <- yes_no(d$DIBEV_A)
+d$hypertension <- yes_no(d$HYPEV_A)
+d$copd <- yes_no(d$COPDEV_A)
+d$income_imputed <- map_factor(d$IMPINCFLG_A, 0:2,
+ c('Reported','Imputed without income bracket','Imputed with income bracket'))
+```
+
+## Assess missingness and create Table 1
+
+```{r missingness_and_table1}
+# Primary working predictor set. Use disease indicators, not their count as well.
+predictors <- c('age_years','sex','race_ethnicity','education','income_group',
+ 'employment','insurance_history','private_coverage','medicare','medicaid',
+ 'usual_care','self_rated_health','diabetes','hypertension','copd')
+a <- d[d$eligible, , drop = FALSE]
+missingness <- data.frame(Variable = predictors,
+ Missing_N = vapply(a[predictors], function(x) sum(is.na(x)), integer(1)))
+missingness$Missing_percent <- 100 * missingness$Missing_N / nrow(a)
+complete <- complete.cases(a[predictors])
+complete_case_check <- data.frame(Sample = c('All eligible','Complete predictors','Missing at least one predictor'),
+ N = c(nrow(a),sum(complete),sum(!complete)),
+ Outcome_positive_N = c(sum(a$unmet_cost==1),sum(a$unmet_cost[complete]==1),sum(a$unmet_cost[!complete]==1)))
+
+# Table 1 includes Missing as a separate row. Percent denominator is each full column.
+# Income values here are those in the main Adult file (one completed imputation).
+base <- d[d$valid_weight & d$valid_design, , drop=FALSE]
+design <- survey::svydesign(ids=~PPSU, strata=~PSTRAT, weights=~WTFA_A, nest=TRUE, data=base)
+design <- subset(design, valid_age & !is.na(unmet_cost))
+table_vars <- c('age_group',setdiff(predictors,'age_years'),'income_imputed')
+rows <- list()
+for (v in table_vars) {
+  values <- as.character(a[[v]])
+  values[is.na(values)] <- 'Missing'
+  categories <- c(levels(a[[v]]), if(any(values=='Missing')) 'Missing')
+  for (category in categories) {
+    for (group in c('Overall','No unmet need','Unmet need')) {
+      des <- design
+      if(group=='No unmet need') des <- subset(des, unmet_cost==0)
+      if(group=='Unmet need') des <- subset(des, unmet_cost==1)
+      x <- as.character(des$variables[[v]])
+      x[is.na(x)] <- 'Missing'
+      des$variables$category_indicator <- as.numeric(x==category)
+      pct <- 100 * as.numeric(coef(survey::svymean(~category_indicator,des)))
+      rows[[length(rows)+1L]] <- data.frame(Variable=v,Category=category,Group=group,
+        Unweighted_N=sum(x==category),Column_N=length(x),Weighted_percent=pct)
+    }
+  }
+}
+table1 <- do.call(rbind, rows)
+```
+
+## Save coding decisions and cleaned data
+
+```{r save_cleaned_data}
+# Dictionary records choices, original variables and official codebook pages.
+dictionary <- data.frame(
+ Variable=predictors,
+ Source=c('AGEP_A','SEX_A','HISPALLP_A','EDUCP_A','RATCAT_A','EMPWRKLSW1_A',
+ 'NOTCOV_A + HINOTYR_A','PRIVATE_A','MEDICARE_A','MEDICAID_A','USUALPL_A',
+ 'PHSTAT_A','DIBEV_A','HYPEV_A','COPDEV_A'),
+ Rule=c('18-85; 85 means 85 or older; 97/99 missing',
+ '1 Male; 2 Female; 7/8/9 missing',
+ 'Retain codes 1-7; 97/98/99 missing; supplied recode includes NCHS imputations',
+ '0-2 less than HS; 3-4 HS/GED; 5-7 college/associate; 8-10 bachelor+; 97-99 missing',
+ '1-3 <100%; 4-7 100-<200%; 8-11 200-<400%; 12-14 >=400%; 98 missing; contains supplied income imputation',
+ '1 Yes; 2 No; 7/8/9 missing; use edited employment recode',
+ 'NOTCOV=1 current uninsured; NOTCOV=2 + HINOTYR=1 insured/gap; NOTCOV=2 + HINOTYR=2 insured/no reported gap; otherwise missing',
+ 'Edited insurance type: 1/2 Yes; 3 No; 7/8/9 missing; overlapping coverage permitted',
+ 'Edited insurance type: 1/2 Yes; 3 No; 7/8/9 missing; overlapping coverage permitted',
+ 'Edited insurance type: 1/2 Yes; 3 No; 7/8/9 missing; overlapping coverage permitted',
+ '1 or 3 Yes; 2 No; 7/8/9 missing',
+ '1 Excellent; 2 Very good; 3 Good; 4 Fair; 5 Poor; 7/8/9 missing',
+ '1 Yes; 2 No; 7/8/9 missing','1 Yes; 2 No; 7/8/9 missing','1 Yes; 2 No; 7/8/9 missing')
+)
+outputs <- list(predictor_missingness=missingness,complete_case_check=complete_case_check,
+ table1_preliminary=table1,variable_dictionary=dictionary)
+for(name in names(outputs)) write.csv(outputs[[name]],file.path(output_dir,paste0(name,'.csv')),row.names=FALSE)
+saveRDS(a,file.path(output_dir,'nhis2024_clean_working_sample.rds'))
+# Preserve the potentially important editing discrepancy for review.
+write.csv(as.data.frame(table(NOTCOV_A=a$NOTCOV_A,HINOTYR_A=a$HINOTYR_A,useNA='ifany')),
+ file.path(output_dir,'coverage_history_crosscheck.csv'),row.names=FALSE)
+writeLines(c('PRELIMINARY DESCRIPTIVE TABLE',
+ 'Counts are unweighted. Percentages use WTFA_A. Missing is included in column denominators.',
+ 'Current insurance uses the edited NOTCOV_A recode. HINOTYR_A is conditional and unedited.',
+ 'Income in Adult file contains supplied imputations. Table is preliminary using the completed values in that file.',
+ 'Final income analysis must address the 10 supplied imputations and their uncertainty.',
+ '15 predictors are working choices, pending instructor review. No model has been fitted by this script.'),
+ file.path(output_dir,'readme.txt'))
+print(missingness,row.names=FALSE)
+print(complete_case_check,row.names=FALSE)
+print(table(a$insurance_history,useNA='ifany'))
+print(table(a$income_imputed,useNA='ifany'))
+cat('\nSaved to',output_dir,'\n')
+```
+
+## Create a readable Table 1 and validate totals
+
+```{r table1_wide_and_checks}
+# A wide layout for reading Table 1 in Excel.
+wide_table <- reshape(table1[,c('Variable','Category','Group','Unweighted_N','Weighted_percent')],
+  idvar=c('Variable','Category'),timevar='Group',direction='wide')
+write.csv(wide_table,file.path(output_dir,'table1_preliminary_wide.csv'),row.names=FALSE)
+# Check that the table includes every record once per variable in each group.
+sums <- aggregate(cbind(Unweighted_N,Weighted_percent)~Variable+Group,table1,sum)
+expected_n <- c('Overall'=nrow(a),'No unmet need'=sum(a$unmet_cost==0),'Unmet need'=sum(a$unmet_cost==1))
+stopifnot(all(sums$Unweighted_N == expected_n[sums$Group]),
+          all(abs(sums$Weighted_percent-100) < 1e-6))
+```
+
+## Audit the working sample
+
+The working sample preserves predictor missing values for audit. Later chunks
+prepare income descriptions and training-fold missing value processing.
+
+```{r audit_working_sample}
+# Reconcile the saved sample, outcome and table using separate checks.
+checks <- c(
+  unique_household_ids = !anyDuplicated(a$HHX),
+  binary_observed_outcome = all(a$unmet_cost %in% c(0,1)),
+  outcome_positive_has_yes = all(
+    a$MEDNG12M_A[a$unmet_cost==1] %in% 1),
+  outcome_negative_has_no = all(
+    a$MEDNG12M_A[a$unmet_cost==0] %in% 2),
+  positive_finite_weights = all(is.finite(a$WTFA_A) & a$WTFA_A>0),
+  count_matches_flow = nrow(a)==tail(flow$Retained_N,1),
+  weighted_prevalence_matches = abs(
+    weighted.mean(a$unmet_cost,a$WTFA_A)*100 -
+    weighted_result$Weighted_percent)<1e-8,
+  no_edited_insurance_conflict = !any(
+    a$NOTCOV_A %in% 1 & (a$PRIVATE_A %in% c(1,2) |
+    a$MEDICARE_A %in% c(1,2) | a$MEDICAID_A %in% c(1,2))),
+  complete_case_counts_reconcile = sum(complete)+sum(!complete)==nrow(a),
+  income_flags_documented = all(a$IMPINCFLG_A %in% 0:2)
+)
+audit_results <- data.frame(Check=names(checks),Passed=as.logical(checks))
+print(audit_results,row.names=FALSE)
+stopifnot(all(checks))
+write.csv(audit_results,file.path(output_dir,'audit_checks.csv'),row.names=FALSE)
+```
+
+## Pool income descriptions across ten NHIS imputations
+
+The NHIS income imputation model includes MEDDL12M_A, part of this study's
+outcome. Supplied imputations are used here for descriptive estimates. For the
+primary prediction analysis, income marked as imputed is restored to missing.
+All prediction preprocessing below is estimated from training records only.
+
+```{r income_multiple_imputation}
+if (!requireNamespace('mitools', quietly=TRUE)) {
+  stop('Please install mitools once using install.packages("mitools").')
+}
+income_zip <- file.path(data_dir,'adultinc24csv.zip')
+if (!file.exists(income_zip)) {
+  download.file('https://ftp.cdc.gov/pub/Health_Statistics/NCHS/Datasets/NHIS/2024/adultinc24csv.zip',
+                income_zip,mode='wb')
+}
+income_data <- read.csv(unz(income_zip,'adultinc24.csv'))
+stopifnot(setequal(unique(income_data$IMPNUM_A),1:10),
+          !anyDuplicated(income_data[c('HHX','IMPNUM_A')]))
+stage3_dir <- file.path(project_dir,'Results','03_income_and_validation')
+dir.create(stage3_dir,recursive=TRUE,showWarnings=FALSE)
+income_levels <- levels(a$income_group)
+income_group_from_code <- function(x) {
+  category <- rep(NA_integer_,length(x))
+  category[x %in% 1:3] <- 1L
+  category[x %in% 4:7] <- 2L
+  category[x %in% 8:11] <- 3L
+  category[x %in% 12:14] <- 4L
+  factor(category,levels=1:4,labels=income_levels)
+}
+income_estimates <- list()
+income_group_df <- list()
+income_counts <- list()
+income_merge_checks <- list()
+for (imputation in 1:10) {
+  inc <- income_data[income_data$IMPNUM_A==imputation,]
+  stopifnot(nrow(inc)==nrow(nhis),!anyDuplicated(inc$HHX))
+  match_id <- match(d$HHX,inc$HHX)
+  stopifnot(!anyNA(match_id))
+  dd <- d
+  dd$income_mi <- income_group_from_code(inc$RATCAT_A[match_id])
+  stopifnot(!anyNA(dd$income_mi),
+    all(inc$IMPINCFLG_A[match_id]==dd$IMPINCFLG_A))
+  # Income reported without imputation must remain the same across all files.
+  reported <- dd$IMPINCFLG_A %in% 0
+  stopifnot(all(as.character(dd$income_mi[reported])==as.character(dd$income_group[reported])))
+  income_merge_checks[[imputation]] <- data.frame(Imputation=imputation,
+    Matched_N=length(match_id),Eligible_N=sum(dd$eligible),
+    Main_file_income_matches=all(as.character(dd$income_mi)==as.character(dd$income_group)))
+  bb <- dd[dd$valid_weight & dd$valid_design,]
+  des <- survey::svydesign(ids=~PPSU,strata=~PSTRAT,weights=~WTFA_A,nest=TRUE,data=bb)
+  des <- subset(des, valid_age & !is.na(unmet_cost))
+  for (group in c('Overall','No unmet need','Unmet need')) {
+    group_des <- des
+    if(group=='No unmet need') group_des <- subset(group_des,unmet_cost==0)
+    if(group=='Unmet need') group_des <- subset(group_des,unmet_cost==1)
+    if(is.null(income_estimates[[group]])) income_estimates[[group]] <- list()
+    income_group_df[[group]] <- survey::degf(group_des)
+    income_estimates[[group]][[imputation]] <- survey::svymean(~income_mi,group_des)
+    tab <- table(group_des$variables$income_mi)
+    income_counts[[length(income_counts)+1L]] <- data.frame(Imputation=imputation,
+      Group=group,Category=names(tab),N=as.integer(tab))
+  }
+}
+income_counts <- do.call(rbind,income_counts)
+pooled_income <- list()
+for(group in names(income_estimates)) {
+  estimates <- income_estimates[[group]]
+  pooled <- mitools::MIcombine(results=lapply(estimates,coef),
+                               variances=lapply(estimates,vcov),
+                               df.complete=income_group_df[[group]])
+  pct <- 100*coef(pooled)
+  se <- 100*sqrt(diag(vcov(pooled)))
+  margin <- qt(.975,df=pooled$df)*se
+  mean_count <- vapply(income_levels,function(category) {
+    mean(income_counts$N[income_counts$Group==group & income_counts$Category==category])
+  },numeric(1))
+  pooled_income[[group]] <- data.frame(Variable='income_group',Category=income_levels,
+    Group=group,Mean_imputation_N=unname(mean_count),Weighted_percent=unname(pct),
+    CI_lower=pmax(0,unname(pct-margin)),CI_upper=pmin(100,unname(pct+margin)))
+}
+pooled_income <- do.call(rbind,pooled_income)
+rownames(pooled_income) <- NULL
+# Category counts are averages across completed datasets and can be fractional.
+# They must not be described as fixed observed participant counts.
+write.csv(pooled_income,file.path(stage3_dir,'income_distribution_10_imputations.csv'),row.names=FALSE)
+write.csv(do.call(rbind,income_merge_checks),file.path(stage3_dir,'income_merge_checks.csv'),row.names=FALSE)
+write.csv(income_counts,file.path(stage3_dir,'income_counts_by_imputation.csv'),row.names=FALSE)
+stopifnot(all(abs(aggregate(Weighted_percent~Group,pooled_income,sum)$Weighted_percent-100)<1e-6))
+# Combine the updated income distribution with the remaining Table 1 rows.
+# Counts for imputed income categories are averages across the ten imputations.
+nonincome <- table1[table1$Variable!='income_group',]
+updated_nonincome <- data.frame(Variable=nonincome$Variable,Category=nonincome$Category,
+  Group=nonincome$Group,Count=nonincome$Unweighted_N,Count_type='Observed unweighted N',
+  Weighted_percent=nonincome$Weighted_percent,CI_lower=NA_real_,CI_upper=NA_real_)
+updated_income <- data.frame(Variable=pooled_income$Variable,Category=pooled_income$Category,
+  Group=pooled_income$Group,Count=pooled_income$Mean_imputation_N,
+  Count_type='Mean unweighted N across 10 imputations',Weighted_percent=pooled_income$Weighted_percent,
+  CI_lower=pooled_income$CI_lower,CI_upper=pooled_income$CI_upper)
+table1_updated <- rbind(updated_nonincome,updated_income)
+write.csv(table1_updated,file.path(stage3_dir,'table1_updated_long.csv'),row.names=FALSE)
+table1_updated_wide <- reshape(table1_updated,idvar=c('Variable','Category'),
+  timevar='Group',direction='wide')
+write.csv(table1_updated_wide,file.path(stage3_dir,'table1_updated_wide.csv'),row.names=FALSE)
+
+print(pooled_income,row.names=FALSE,digits=4)
+```
+
+## Prepare a prediction sample using reported income
+
+The working choice is to treat all income with IMPINCFLG_A equal to 1 or 2 as
+missing in prediction. This also sets aside partial bracket information for some
+respondents. Missingness indicators and training-fold weighted modes provide a
+simple baseline that can be reviewed with the instructor. The supplied income
+values remain available in the earlier descriptive dataset.
+
+```{r reported_income_for_prediction}
+model_data <- a
+model_data$income_group[model_data$IMPINCFLG_A %in% c(1,2)] <- NA
+model_data$cluster_id <- interaction(model_data$PSTRAT,model_data$PPSU,
+                                    drop=TRUE,lex.order=TRUE)
+model_data$cluster_id <- as.character(model_data$cluster_id)
+model_missingness <- data.frame(Variable=predictors,
+  Missing_N=vapply(model_data[predictors],function(x)sum(is.na(x)),integer(1)))
+model_missingness$Missing_percent <- 100*model_missingness$Missing_N/nrow(model_data)
+model_complete <- complete.cases(model_data[predictors])
+model_sample_summary <- data.frame(Sample=c('All eligible before fold preprocessing',
+  'Complete predictors using reported income'),
+  N=c(nrow(model_data),sum(model_complete)),
+  Outcome_positive_N=c(sum(model_data$unmet_cost==1),sum(model_data$unmet_cost[model_complete]==1)))
+write.csv(model_missingness,file.path(stage3_dir,'prediction_predictor_missingness.csv'),row.names=FALSE)
+write.csv(model_sample_summary,file.path(stage3_dir,'prediction_sample_summary.csv'),row.names=FALSE)
+saveRDS(model_data,file.path(stage3_dir,'prediction_sample_before_fold_preprocessing.rds'))
+print(model_sample_summary,row.names=FALSE)
+```
+
+## Define reproducible cluster grouped validation folds
+
+Each cluster is the pair PSTRAT and PPSU. Clusters are shuffled within each
+stratum and allocated across folds. The same outer folds will be used by both
+models. Outcome counts are inspected after allocation, but outcomes do not enter
+the assignment algorithm. Inner folds are built from each outer training set.
+
+```{r define_grouped_folds}
+make_cluster_folds <- function(data,k,seed) {
+  groups <- unique(data[c('cluster_id','PSTRAT')])
+  stopifnot(!anyDuplicated(groups$cluster_id),nrow(groups)>=k)
+  set.seed(seed)
+  groups$fold <- NA_integer_
+  for(stratum in unique(groups$PSTRAT)) {
+    index <- which(groups$PSTRAT==stratum)
+    index <- index[sample.int(length(index))]
+    order <- sample.int(k)
+    groups$fold[index] <- rep(order,length.out=length(index))
+  }
+  fold <- groups$fold[match(data$cluster_id,groups$cluster_id)]
+  stopifnot(!anyNA(fold),setequal(unique(fold),seq_len(k)))
+  fold
+}
+model_data$outer_fold <- make_cluster_folds(model_data,k=5,seed=2026)
+fold_map <- model_data[c('HHX','PSTRAT','PPSU','cluster_id','outer_fold')]
+write.csv(fold_map,file.path(stage3_dir,'outer_fold_assignments.csv'),row.names=FALSE)
+fold_summary <- do.call(rbind,lapply(1:5,function(fold) {
+  x <- model_data[model_data$outer_fold==fold,]
+  data.frame(Fold=fold,N=nrow(x),Outcome_positive_N=sum(x$unmet_cost==1),
+    Cluster_N=length(unique(x$cluster_id)),
+    Weighted_outcome_percent=100*weighted.mean(x$unmet_cost,x$WTFA_A),
+    Weight_total=sum(x$WTFA_A))
+}))
+write.csv(fold_summary,file.path(stage3_dir,'outer_fold_summary.csv'),row.names=FALSE)
+print(fold_summary,row.names=FALSE)
+```
+
+## Learn and check missing value processing within training folds
+
+Categorical replacements are the most common category after weighting the
+training records. The same replacements are applied to the held-out records.
+An indicator is added for each predictor that has missing values in training.
+The function reads only the prespecified predictors and training weights.
+
+```{r train_only_preprocessing}
+fit_preprocessor <- function(training,variables) {
+  fill <- list()
+  indicator_vars <- variables[vapply(training[variables],anyNA,logical(1))]
+  for(v in variables) {
+    x <- training[[v]]
+    observed <- !is.na(x)
+    if(!any(observed)) stop('Predictor entirely missing in training: ',v)
+    if(is.factor(x)) {
+      totals <- tapply(training$WTFA_A[observed],as.character(x[observed]),sum)
+      fill[[v]] <- names(totals)[which.max(totals)]
+    } else {
+      # Age is observed for all eligible adults under the current sample rule.
+      # This median fallback is estimated from training records only.
+      fill[[v]] <- median(x[observed])
+    }
+  }
+  list(fill=fill,indicator_vars=indicator_vars,variables=variables)
+}
+apply_preprocessor <- function(data,recipe) {
+  output <- data[recipe$variables]
+  for(v in recipe$variables) {
+    missing <- is.na(output[[v]])
+    if(v %in% recipe$indicator_vars) {
+      output[[paste0(v,'_missing')]] <- as.integer(missing)
+    }
+    output[[v]][missing] <- recipe$fill[[v]]
+  }
+  stopifnot(!anyNA(output))
+  output
+}
+preprocessing_audit <- list()
+validation_recipes <- list()
+for(outer in 1:5) {
+  training <- model_data[model_data$outer_fold!=outer,]
+  heldout <- model_data[model_data$outer_fold==outer,]
+  stopifnot(length(intersect(training$cluster_id,heldout$cluster_id))==0L,
+            length(intersect(training$HHX,heldout$HHX))==0L)
+  recipe <- fit_preprocessor(training,predictors)
+  processed_training <- apply_preprocessor(training,recipe)
+  processed_heldout <- apply_preprocessor(heldout,recipe)
+  stopifnot(identical(names(processed_training),names(processed_heldout)))
+  # Changing outcomes cannot change a predictor-only recipe or its transformed inputs.
+  changed_training <- training
+  changed_training$unmet_cost <- 1-changed_training$unmet_cost
+  stopifnot(identical(recipe,fit_preprocessor(changed_training,predictors)))
+  inner_fold <- make_cluster_folds(training,k=3,seed=2026+outer)
+  inner_recipes <- list()
+  for(inner in 1:3) {
+    inner_training <- training[inner_fold!=inner,]
+    inner_heldout <- training[inner_fold==inner,]
+    stopifnot(length(intersect(inner_training$cluster_id,inner_heldout$cluster_id))==0L)
+    inner_recipe <- fit_preprocessor(inner_training,predictors)
+    xx <- apply_preprocessor(inner_training,inner_recipe)
+    yy <- apply_preprocessor(inner_heldout,inner_recipe)
+    stopifnot(identical(names(xx),names(yy)))
+    inner_recipes[[inner]] <- inner_recipe
+    preprocessing_audit[[length(preprocessing_audit)+1L]] <- data.frame(
+      Outer_fold=outer,Level='Inner',Inner_fold=inner,
+      Train_N=nrow(xx),Heldout_N=nrow(yy),Predictor_columns=ncol(xx),
+      Remaining_NA=sum(is.na(xx))+sum(is.na(yy)),Cluster_overlap=0L)
+  }
+  preprocessing_audit[[length(preprocessing_audit)+1L]] <- data.frame(
+    Outer_fold=outer,Level='Outer',Inner_fold=NA_integer_,
+    Train_N=nrow(processed_training),Heldout_N=nrow(processed_heldout),
+    Predictor_columns=ncol(processed_training),
+    Remaining_NA=sum(is.na(processed_training))+sum(is.na(processed_heldout)),Cluster_overlap=0L)
+  validation_recipes[[outer]] <- list(outer_recipe=recipe,
+    inner_assignment=data.frame(HHX=training$HHX,inner_fold=inner_fold),inner_recipes=inner_recipes)
+}
+preprocessing_audit <- do.call(rbind,preprocessing_audit)
+stopifnot(all(preprocessing_audit$Remaining_NA==0),
+          all(preprocessing_audit$Cluster_overlap==0),
+          sum(fold_summary$N)==nrow(model_data))
+write.csv(preprocessing_audit,file.path(stage3_dir,'preprocessing_audit.csv'),row.names=FALSE)
+saveRDS(list(fold_map=fold_map,recipes=validation_recipes,predictors=predictors),
+        file.path(stage3_dir,'validation_preparation.rds'))
+writeLines(c(
+ 'Income description: all 10 NHIS income imputations, matched by HHX and pooled with Rubin rules.',
+ 'Income prediction: IMPINCFLG_A 1/2 income restored to missing to avoid using outcome-informed supplied imputations.',
+ 'Source: NHIS 2024 income-imputation technical report Appendix C lists MEDDL12M_A as an imputation predictor.',
+ 'This conservative choice also discards partial income-bracket information for some adults.',
+ 'Remaining predictor gaps: weighted training-mode imputation plus training-defined missingness indicators.',
+ 'Five outer folds and three inner folds. PSTRAT/PPSU pairs are kept together.',
+ 'Prepared predictors contain no remaining NA in tested training or held-out splits.',
+ 'No predictive model performance has been estimated at this preparation stage.'),
+ file.path(stage3_dir,'analysis_decisions.txt'))
+print(preprocessing_audit,row.names=FALSE)
+```
+
+
+## Regression2 association and internal validation
+
+```{r course_models}
+income_levels <- levels(a$income_group)
+options(survey.lonely.psu="adjust",survey.adjust.domain.lonely=TRUE)
+design <- function(d) survey::svydesign(~PPSU,strata=~PSTRAT,weights=~WTFA_A,data=d,nest=TRUE)
+groups <- list(M1=c("age_years","sex","race_ethnicity"), M2=c("age_years","sex","race_ethnicity","education","income_group","employment","current_insurance"))
+groups$M3 <- c(groups$M2,"self_rated_health","usual_care")
+fit <- function(d,x) {
+ f <- reformulate(c("splines::ns(age_years,df=3)",setdiff(names(x),"age_years")), "unmet_cost")
+ m <- survey::svyglm(f, design(cbind(d[c("PPSU","PSTRAT","WTFA_A","unmet_cost")],x)),family=quasibinomial())
+ stopifnot(m$converged,!anyNA(coef(m)))
+ m
+}
+pred <- function(m,x) as.numeric(predict(m,newdata=x,type="response",se.fit=FALSE))
+auc <- function(y,p,w) {
+ z <- aggregate(cbind(pos=w*y,neg=w*(1-y))~p,FUN=sum)
+ z <- z[order(z$p),]
+ sum(z$pos*(cumsum(z$neg)-z$neg/2))/sum(z$pos)/sum(z$neg)
+}
+wquant <- function(p,w,q) {i <- order(p); p[i][which(cumsum(w[i])/sum(w)>=q)[1]]}
+out <- lapply(1:5,function(k) {
+ tr <- model_data[model_data$outer_fold!=k,]; te <- model_data[model_data$outer_fold==k,]
+ z <- te[c("HHX","unmet_cost","WTFA_A")]
+ for(n in names(groups)){
+  recipe <- fit_preprocessor(tr,groups[[n]])
+  x <- apply_preprocessor(tr,recipe); xt <- apply_preprocessor(te,recipe)
+  m <- fit(tr,x); z[[n]] <- pred(m,xt)
+  if(n=="M3") z$high <- z$M3 >= wquant(pred(m,x),tr$WTFA_A,.8)
+ }
+ z
+})
+o <- do.call(rbind,out)
+stopifnot(nrow(o)==nrow(model_data),!anyDuplicated(o$HHX),all(is.finite(o$M3)))
+metrics <- do.call(rbind,lapply(names(groups),function(n) data.frame(model=n,auc=auc(o$unmet_cost,o[[n]],o$WTFA_A),brier=weighted.mean((o[[n]]-o$unmet_cost)^2,o$WTFA_A))))
+strata <- do.call(rbind,lapply(c(FALSE,TRUE),function(h){s <- o[o$high==h,]; data.frame(high=h,share=sum(s$WTFA_A)/sum(o$WTFA_A),prevalence=weighted.mean(s$unmet_cost,s$WTFA_A),case_capture=sum(s$unmet_cost*s$WTFA_A)/sum(o$unmet_cost*o$WTFA_A))}))
+models <- lapply(1:10,function(i){
+ inc <- income_data[income_data$IMPNUM_A==i,]
+ d <- a
+ d$income_group <- income_group_from_code(inc$RATCAT_A[match(d$HHX,inc$HHX)])
+ d <- d[complete.cases(d[groups$M3]),]
+ fit(d,d[groups$M3])
+})
+mi <- mitools::MIcombine(lapply(models,coef),lapply(models,vcov),df.complete=models[[1]]$df.residual)
+ci <- summary(mi,logeffect=TRUE)
+write.csv(ci,file.path(project_dir,"odds_ratios.csv"))
+write.csv(metrics,file.path(project_dir,"metrics.csv"),row.names=FALSE)
+write.csv(strata,file.path(project_dir,"strata.csv"),row.names=FALSE)
+print(metrics);print(strata);cat("Inference N:",nrow(models[[1]]$survey.design$variables),"\n")
+p <- o$M3; w <- o$WTFA_A
+bin <- cut(p,unique(c(-Inf,sapply(seq(.1,.9,.1),function(q)wquant(p,w,q)),Inf)),include.lowest=TRUE)
+cal <- do.call(rbind,lapply(split(seq_along(p),bin),function(i)data.frame(predicted=weighted.mean(p[i],w[i]),observed=weighted.mean(o$unmet_cost[i],w[i]))))
+write.csv(cal,file.path(project_dir,"calibration.csv"),row.names=FALSE)
+```
+
+
+## Report tables and model checks
+
+The bivariate table reports unadjusted survey-weighted prevalence by predictor
+category and Rao–Scott tests. Income is summarized separately across ten
+imputations in the descriptive table. Its association is assessed in the pooled
+adjusted model rather than with a test based on a single completed dataset.
+
+```{r report_checks}
+biv_design <- design(a)
+biv_vars <- c("age_group", setdiff(groups$M3, c("age_years", "income_group")))
+bivariate <- do.call(rbind, lapply(biv_vars, function(v) {
+  des <- biv_design[!is.na(biv_design$variables[[v]]), ]
+  f <- reformulate(v)
+  rates <- survey::svyby(~unmet_cost, f, des, survey::svymean,
+                         vartype = "ci", na.rm = TRUE)
+  test <- survey::svychisq(reformulate(c(v, "unmet_cost")), des, statistic = "F")
+  data.frame(variable = v, category = rates[[v]],
+             n = as.integer(table(des$variables[[v]])[as.character(rates[[v]])]),
+             prevalence = unname(coef(rates)), lower = rates$ci_l, upper = rates$ci_u,
+             p_value = unname(test$p.value))
+}))
+stopifnot(all(is.finite(bivariate$prevalence)), all(is.finite(bivariate$p_value)))
+write.csv(bivariate, file.path(project_dir, "bivariate.csv"), row.names = FALSE)
+
+# Check whether the main adjusted estimates depend on the age spline.
+linear_age_models <- lapply(models, function(m) {
+  rhs <- reformulate(groups$M3, "unmet_cost")
+  alt <- survey::svyglm(rhs, m$survey.design, family = quasibinomial())
+  stopifnot(alt$converged, !anyNA(coef(alt)))
+  alt
+})
+linear_pool <- mitools::MIcombine(lapply(linear_age_models, coef),
+                                 lapply(linear_age_models, vcov),
+                                 df.complete = linear_age_models[[1]]$df.residual)
+shared_terms <- intersect(names(coef(mi)), names(coef(linear_pool)))
+age_sensitivity <- data.frame(term = shared_terms,
+  spline_OR = exp(coef(mi)[shared_terms]), linear_OR = exp(coef(linear_pool)[shared_terms]))
+write.csv(age_sensitivity, file.path(project_dir, "age_sensitivity.csv"), row.names = FALSE)
+write.csv(data.frame(imputation = seq_along(models),
+                     n = vapply(models, function(m) nrow(m$survey.design$variables), integer(1))),
+          file.path(project_dir, "inference_sample.csv"), row.names = FALSE)
+
+# Limit the axes to the observed range to show the calibration deviations.
+grDevices::png(file.path(project_dir, "calibration.png"),
+               width = 1500, height = 1100, res = 210)
+lim <- c(0, max(cal$predicted, cal$observed) * 1.08)
+plot(100 * cal$predicted, 100 * cal$observed, xlim = 100 * lim, ylim = 100 * lim,
+     xlab = "Average predicted probability (%)", ylab = "Observed prevalence (%)",
+     pch = 19, col = "#254B69")
+abline(0, 1, lty = 2, col = "gray45")
+grDevices::dev.off()
+```
+
+## Sensitivity to influential survey clusters
+
+Screen changes in the three prespecified log odds ratios with a first-order
+case-deletion approximation. Rank strata-by-PSU clusters by the maximum absolute
+pooled change across the three contrasts. Refit and pool all ten models after
+deleting each of the three top-ranked clusters individually, then all three
+together. This is a targeted sensitivity analysis, not a replacement estimator.
+
+```{r cluster_influence}
+key_terms <- c("current_insuranceUninsured", "self_rated_healthPoor", "usual_careYes")
+cluster_key <- function(d) paste(d$PSTRAT, d$PPSU, sep = "/")
+screen_change <- lapply(models, function(m) {
+  x <- model.matrix(m)
+  fitted_prob <- fitted(m)
+  w <- m$prior.weights
+  y <- model.response(model.frame(m))
+  stopifnot(nrow(x) == nrow(m$survey.design$variables))
+  information <- crossprod(x, x * (w * fitted_prob * (1 - fitted_prob)))
+  scores <- rowsum(x * (w * (y - fitted_prob)),
+                   cluster_key(m$survey.design$variables))
+  shift <- -t(solve(information, t(scores)))
+  shift[, key_terms, drop = FALSE]
+})
+cluster_ids <- rownames(screen_change[[1]])
+stopifnot(all(vapply(screen_change, function(x)
+  setequal(rownames(x), cluster_ids), logical(1))))
+pooled_shift <- Reduce("+", lapply(screen_change, function(x) x[cluster_ids, ,
+                        drop = FALSE])) / length(screen_change)
+ranked <- names(sort(apply(abs(pooled_shift), 1, max), decreasing = TRUE))
+top_clusters <- head(ranked, 3)
+scenarios <- c(as.list(top_clusters), list(top_clusters))
+cluster_results <- do.call(rbind, lapply(seq_along(scenarios), function(i) {
+  omitted <- scenarios[[i]]
+  fits <- lapply(models, function(m) {
+    des <- m$survey.design
+    keep <- !cluster_key(des$variables) %in% omitted
+    alt <- survey::svyglm(formula(m), design = des[keep, ], family = quasibinomial())
+    stopifnot(alt$converged, !anyNA(coef(alt)))
+    alt
+  })
+  pooled <- mitools::MIcombine(lapply(fits, coef), lapply(fits, vcov),
+                               df.complete = fits[[1]]$df.residual)
+  original <- exp(coef(mi)[key_terms])
+  deleted <- exp(coef(pooled)[key_terms])
+  data.frame(scenario = if (i <= 3) paste("Cluster", i) else "All three",
+             excluded_psu = paste(omitted, collapse = ";"),
+             excluded_n_first_imputation = nrow(models[[1]]$survey.design$variables) -
+               nrow(fits[[1]]$survey.design$variables),
+             term = key_terms, full_or = unname(original),
+             deleted_or = unname(deleted), percent_change = 100 * unname(deleted / original - 1))
+}))
+stopifnot(nrow(cluster_results) == 12L, all(is.finite(cluster_results$deleted_or)))
+write.csv(cluster_results, file.path(project_dir, "cluster_influence.csv"), row.names = FALSE)
+```
